@@ -1,5 +1,9 @@
 # pi-hallucination-guard
 
+> 이 레포의 코드는 AI로 생성했으며, 사람이 코드를 검토하지 않았습니다.
+
+![AI generated, not reviewed by a human](https://img.shields.io/badge/AI%20generated-not%20reviewed%20by%20a%20human-orange)
+
 [English](./README.md) | 한국어
 
 에이전트의 최종 답변에 포함된 환각(hallucination)과 URL 인용 오류를 검증하고 잡아내는 [Pi](https://pi.dev) 확장(extension)입니다.
