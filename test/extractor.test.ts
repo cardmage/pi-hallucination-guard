@@ -2,11 +2,9 @@ import { describe, expect, it } from "vitest";
 import {
 	assistantText,
 	canonicalKey,
-	extractTurnContext,
 	extractUrls,
 	lastAssistantIndex,
 	maskCode,
-	snippetAround,
 	trimUrlCandidate,
 } from "../src/extractor.ts";
 
@@ -111,12 +109,6 @@ describe("helpers", () => {
 		expect(canonicalKey("https://a.com./")).toBe("https://a.com/");
 		expect(canonicalKey("https://a.com/x/?q=1")).toBe("https://a.com/x/?q=1");
 	});
-
-	it("snippetAround", () => {
-		const text = `${"a".repeat(300)}URL${"b".repeat(300)}`;
-		const s = snippetAround(text, 300, 3, 10);
-		expect(s).toBe(`…${"a".repeat(10)}URL${"b".repeat(10)}…`);
-	});
 });
 
 describe("context message helpers", () => {
@@ -138,64 +130,5 @@ describe("context message helpers", () => {
 		expect(idx).toBe(messages.length - 1);
 		expect(assistantText(messages[idx])).toBe("Final https://final.com/h");
 		expect(lastAssistantIndex([{ role: "user", content: "x" }])).toBe(-1);
-	});
-
-	it("extracts turn context from the last user prompt, tool results, and final assistant message", () => {
-		const idx = lastAssistantIndex(messages);
-		const turn = extractTurnContext(messages, idx);
-		expect(turn.userPrompt).toBe("Check https://user-given.com/page please");
-		expect(turn.toolResults).toEqual([
-			{
-				toolName: "fetch",
-				isError: false,
-				content: "Found https://tool-result.com/c",
-			},
-		]);
-		expect(turn.assistantAnswer).toBe("Final https://final.com/h");
-	});
-
-	it("skips pi-hallucination-guard rewrite feedback messages when finding the original user prompt and tool results", () => {
-		const rewriteTurn = [
-			...messages,
-			{
-				role: "user",
-				customType: "pi-hallucination-guard",
-				content: "[pi-hallucination-guard] Your last answer was flagged as likely incorrect...",
-			},
-			{
-				role: "assistant",
-				content: [{ type: "text", text: "Corrected answer based on tool output." }],
-			},
-		];
-		const idx = lastAssistantIndex(rewriteTurn);
-		const turn = extractTurnContext(rewriteTurn, idx);
-		expect(turn.userPrompt).toBe("Check https://user-given.com/page please");
-		expect(turn.toolResults).toEqual([
-			{
-				toolName: "fetch",
-				isError: false,
-				content: "Found https://tool-result.com/c",
-			},
-		]);
-		expect(turn.assistantAnswer).toBe("Corrected answer based on tool output.");
-	});
-
-	it("skips legacy pi-guard rewrite feedback messages for backward compatibility", () => {
-		const rewriteTurn = [
-			...messages,
-			{
-				role: "user",
-				customType: "pi-guard",
-				content: "[pi-guard] Your last answer cites URLs that appear not to exist...",
-			},
-			{
-				role: "assistant",
-				content: [{ type: "text", text: "Corrected answer based on tool output." }],
-			},
-		];
-		const idx = lastAssistantIndex(rewriteTurn);
-		const turn = extractTurnContext(rewriteTurn, idx);
-		expect(turn.userPrompt).toBe("Check https://user-given.com/page please");
-		expect(turn.assistantAnswer).toBe("Corrected answer based on tool output.");
 	});
 });

@@ -1,54 +1,79 @@
 /**
- * pi-hallucination-guard: verifies URLs and detects hallucinated answers in the agent's final answer.
+ * pi-hallucination-guard: checks the URLs an answer cites as its sources.
  *
- * HTTP check first (404/410/NXDOMAIN = hallucinated), LLM judgement only for URLs the
- * HTTP check cannot decide. Hallucinated URLs trigger a rewrite request (mode "rewrite",
- * up to maxRewrites per user prompt) or a warning (mode "warn").
+ *   Stage 1 — the URL exists (HTTP, GitHub API via `gh`, Jira / Confluence API, a custom command,
+ *             a logged-in browser, or a tool result already in the conversation).
+ *   Stage 2 — the page says what it is cited for (a small, fast model reads the relevant passages).
+ *
+ * A failing answer is sent back to the agent for a rewrite (mode "rewrite", up to `maxRewrites`
+ * per user prompt) or reported to the user (mode "warn").
  */
 
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
 import { matchesKey } from "@earendil-works/pi-tui";
+import { type CheckDeps, type CheckReport, checkAnswer, selectUrls, speculate } from "./check.ts";
 import { defaultConfig, getConfigPath, loadConfig } from "./config.ts";
-import { evaluateWithDecider, resolveDeciderModel } from "./decider.ts";
+import { ContextIndex } from "./context.ts";
 import { closeDispatcher, createDispatcher, type DispatcherBuild } from "./dispatcher.ts";
-import {
-	assistantText,
-	CUSTOM_TYPE,
-	type ExtractedUrl,
-	extractTurnContext,
-	extractUrls,
-	type LooseMessage,
-	lastAssistantIndex,
-	snippetAround,
-} from "./extractor.ts";
-import { skipReason } from "./filter.ts";
-import { checkUrls } from "./http-check.ts";
-import type { DeciderFinding, HttpCheckResult, PiGuardConfig, UrlFinding } from "./types.ts";
-import { resolveVerifierModel, type VerifyItem, verifyWithLlm } from "./verifier.ts";
+import { runCommand } from "./exec.ts";
+import { assistantText, CUSTOM_TYPE, type LooseMessage, lastAssistantIndex } from "./extractor.ts";
+import { Grounder } from "./grounding.ts";
+import { pickGroundingModel } from "./model.ts";
+import { actionable, buildFullReport, buildRewriteMessage, buildStatus, buildWarning, classify, slim } from "./report.ts";
+import { Resolvers } from "./resolvers/index.ts";
+import { trace } from "./trace.ts";
+import type { GuardConfig } from "./types.ts";
 
 export const STATUS_KEY = "pi-hallucination-guard";
+export const COMMAND = "citation-guard";
+
+export interface GuardOptions {
+	/** Check loopback / private hosts too (tests). */
+	allowPrivate?: boolean;
+	/** Use this config instead of the file (tests). */
+	config?: GuardConfig;
+}
 
 interface GuardState {
-	config: PiGuardConfig;
+	config: GuardConfig;
+	configPath: string;
 	net: DispatcherBuild | undefined;
-	/** Session cache of HTTP check results, by canonical URL key. */
-	httpCache: Map<string, HttpCheckResult>;
-	/** Session cache of decisive findings, by canonical URL key. */
-	cache: Map<string, UrlFinding>;
+	resolvers: Resolvers | undefined;
+	grounder: { key: string; grounder: Grounder; how: string } | undefined;
 	rewriteCount: number;
-	deciderRewriteCount: number;
-	networkWarned: boolean;
 	warned: Set<string>;
+	prefetch: {
+		controller: AbortController;
+		scannedLength: number;
+		started: { resolved: Set<string>; judged: Set<string> };
+		/** Conversation before the message being streamed. */
+		context: ContextIndex | undefined;
+	};
+	last: CheckReport | undefined;
+}
+
+function newPrefetch(): GuardState["prefetch"] {
+	return { controller: new AbortController(), scannedLength: 0, started: { resolved: new Set(), judged: new Set() }, context: undefined };
 }
 
 function notify(ctx: ExtensionContext, message: string, type: "info" | "warning" | "error" = "warning"): void {
-	if (!ctx.hasUI) return;
+	if (!ctx.hasUI) {
+		// Print / JSON mode has no notification area; stderr keeps stdout clean for the answer.
+		if (type !== "info") process.stderr.write(`${message}\n`);
+		return;
+	}
 	try {
 		ctx.ui.notify(message, type);
 	} catch {
 		// UI unavailable
 	}
+}
+
+/** Output of a command the user ran: a notification in the UI, stderr otherwise (pi keeps stdout for the answer). */
+function say(ctx: ExtensionContext, message: string, type: "info" | "warning" | "error" = "info"): void {
+	if (ctx.hasUI) notify(ctx, message, type);
+	else process.stderr.write(`${message}\n`);
 }
 
 function setStatus(ctx: ExtensionContext, text: string | undefined): void {
@@ -60,346 +85,211 @@ function setStatus(ctx: ExtensionContext, text: string | undefined): void {
 	}
 }
 
-function describeHttp(r: HttpCheckResult | undefined): string {
-	if (!r) return "";
-	if (r.status !== undefined && !r.error) return `HTTP ${r.status}`;
-	if (r.status !== undefined) return `HTTP ${r.status}, ${r.error}`;
-	return r.error ?? r.verdict;
-}
+export function createGuard(options: GuardOptions = {}) {
+	return function piHallucinationGuard(pi: ExtensionAPI): void {
+		const state: GuardState = {
+			config: options.config ?? defaultConfig(),
+			configPath: "",
+			net: undefined,
+			resolvers: undefined,
+			grounder: undefined,
+			rewriteCount: 0,
+			warned: new Set(),
+			prefetch: newPrefetch(),
+			last: undefined,
+		};
 
-/** Feedback sent to the agent when hallucinated or unsupported URLs are found. */
-export function buildRewriteMessage(failed: readonly UrlFinding[]): string {
-	const lines = failed.map((f) => `- ${f.url} — ${f.reason}`);
-	return [
-		"[pi-hallucination-guard] Your last answer cites URLs that appear not to exist or do not support the cited claim:",
-		...lines,
-		"",
-		"Rewrite your answer. Remove these URLs, fix the inaccurate claims, or replace them with real URLs whose content you have verified with a tool (for example a web search or by fetching the page). Do not guess or construct URLs. Keep the rest of the answer the same, and do not mention this check.",
-	].join("\n");
-}
+		const warnOnce = (ctx: ExtensionContext, message: string) => {
+			if (state.warned.has(message)) return;
+			state.warned.add(message);
+			notify(ctx, message, "warning");
+		};
 
-/** Warning shown to the user when hallucinated or unsupported URLs remain. */
-export function buildWarning(failed: readonly UrlFinding[]): string {
-	const lines = failed.map((f) => `• ${f.url} (${f.reason})`);
-	return [`pi-hallucination-guard: ${failed.length} URL(s) in the answer failed verification:`, ...lines].join("\n");
-}
+		const shutdown = async () => {
+			state.prefetch.controller.abort();
+			const { net, resolvers } = state;
+			state.net = undefined;
+			state.resolvers = undefined;
+			state.grounder = undefined;
+			await resolvers?.close();
+			await closeDispatcher(net?.dispatcher);
+		};
 
-/** Feedback sent to the agent when the decider model flags the answer as wrong. */
-export function buildDeciderRewriteMessage(finding: DeciderFinding): string {
-	const pct = Math.round(finding.probability * 100);
-	const thr = Math.round(finding.threshold * 100);
-	const flaggedDims = (finding.breakdown ?? [])
-		.filter((b) => b.risk >= 0.5)
-		.sort((a, b) => b.risk - a.risk)
-		.map((b) => `- ${b.id}: ${Math.round(b.risk * 100)}% risk`);
-	return [
-		`[pi-hallucination-guard] Your last answer was flagged as likely incorrect by the answer verifier (${finding.provider}/${finding.model}: ${pct}% >= ${thr}% threshold).`,
-		...(flaggedDims.length > 0 ? ["", "Flagged dimensions:", ...flaggedDims] : []),
-		"",
-		"Review your answer against the user prompt and the tool outputs from this turn. Fix any factual errors, logical contradictions, or claims not supported by the evidence. Do not mention this check.",
-	].join("\n");
-}
+		pi.on("session_start", async (_event, ctx) => {
+			await shutdown();
+			state.rewriteCount = 0;
+			state.warned.clear();
+			state.last = undefined;
+			state.prefetch = newPrefetch();
 
-/** Warning shown to the user when the decider model flags the answer as wrong. */
-export function buildDeciderWarning(finding: DeciderFinding): string {
-	const pct = Math.round(finding.probability * 100);
-	const thr = Math.round(finding.threshold * 100);
-	const topRisks = (finding.breakdown ?? [])
-		.filter((b) => b.risk >= 0.5)
-		.sort((a, b) => b.risk - a.risk)
-		.map((b) => `${b.id}=${Math.round(b.risk * 100)}%`);
-	const detailSuffix = topRisks.length > 0 ? ` [${topRisks.join(", ")}]` : "";
-	return `pi-hallucination-guard: answer flagged as potentially incorrect (${pct}% >= ${thr}%, model: ${finding.provider}/${finding.model})${detailSuffix}`;
-}
-
-export default function piHallucinationGuard(pi: ExtensionAPI): void {
-	const state: GuardState = {
-		config: defaultConfig(),
-		net: undefined,
-		httpCache: new Map(),
-		cache: new Map(),
-		rewriteCount: 0,
-		deciderRewriteCount: 0,
-		networkWarned: false,
-		warned: new Set(),
-	};
-
-	const warnOnce = (ctx: ExtensionContext, message: string) => {
-		if (state.warned.has(message)) return;
-		state.warned.add(message);
-		notify(ctx, message, "warning");
-	};
-
-	pi.on("session_start", async (_event, ctx) => {
-		await closeDispatcher(state.net?.dispatcher);
-		state.net = undefined;
-		state.httpCache.clear();
-		state.cache.clear();
-		state.rewriteCount = 0;
-		state.deciderRewriteCount = 0;
-		state.networkWarned = false;
-		state.warned.clear();
-
-		const path = getConfigPath(getAgentDir());
-		const loaded = await loadConfig(path);
-		state.config = loaded.config;
-		if (loaded.warnings.length > 0) {
-			notify(ctx, `pi-hallucination-guard: problems in ${path}:\n${loaded.warnings.map((w) => `• ${w}`).join("\n")}`, "warning");
-		}
-		if (state.config.enabled && state.config.http.enabled) {
+			const agentDir = getAgentDir();
+			state.configPath = getConfigPath(agentDir);
+			if (!options.config) {
+				const loaded = await loadConfig(state.configPath);
+				state.config = loaded.config;
+				if (loaded.warnings.length > 0) {
+					notify(ctx, `pi-hallucination-guard: problems in ${state.configPath}:\n${loaded.warnings.map((w) => `• ${w}`).join("\n")}`, "warning");
+				}
+			}
+			if (!state.config.enabled) return;
 			try {
 				state.net = createDispatcher(state.config.http);
 				for (const w of state.net.warnings) notify(ctx, `pi-hallucination-guard: ${w}`, "warning");
 			} catch (err) {
-				notify(ctx, `pi-hallucination-guard: cannot create HTTP client (${err instanceof Error ? err.message : String(err)}); using LLM-only checks`, "warning");
+				notify(ctx, `pi-hallucination-guard: cannot create HTTP client (${err instanceof Error ? err.message : String(err)})`, "warning");
 			}
-		}
-	});
-
-	pi.on("session_shutdown", async () => {
-		const net = state.net;
-		state.net = undefined;
-		await closeDispatcher(net?.dispatcher);
-	});
-
-	pi.on("before_agent_start", (event) => {
-		// A new user prompt starts a new rewrite budget. Rewrite continuations never pass here.
-		if (event.messageType === "user") {
-			state.rewriteCount = 0;
-			state.deciderRewriteCount = 0;
-		}
-	});
-
-	async function evaluate(
-		candidates: readonly ExtractedUrl[],
-		answer: string,
-		ctx: ExtensionContext,
-		signal: AbortSignal,
-	): Promise<UrlFinding[]> {
-		const cfg = state.config;
-		const findings = new Map<string, UrlFinding>();
-		const pending: ExtractedUrl[] = [];
-		for (const c of candidates) {
-			const hit = state.cache.get(c.key);
-			// When verifyContent is enabled, HTTP 200 URLs with pageContent must be checked against the current answer's context.
-			if (hit && !(cfg.verifyContent && hit.http?.verdict === "OK")) {
-				findings.set(c.key, { ...hit, url: c.url });
-			} else {
-				pending.push(c);
-			}
-		}
-		if (pending.length === 0) return candidates.map((c) => findings.get(c.key)!);
-
-		// 1. HTTP (use httpCache when available)
-		const httpByKey = new Map<string, HttpCheckResult>();
-		const httpPending: ExtractedUrl[] = [];
-		for (const p of pending) {
-			const cachedHttp = state.httpCache.get(p.key);
-			if (cachedHttp) httpByKey.set(p.key, { ...cachedHttp, url: p.url });
-			else httpPending.push(p);
-		}
-
-		let freshHttpResults: HttpCheckResult[] = [];
-		if (httpPending.length > 0) {
-			if (cfg.http.enabled && state.net) {
-				freshHttpResults = await checkUrls(
-					httpPending.map((p) => p.url),
-					{
-						dispatcher: state.net.dispatcher,
-						timeoutMs: cfg.http.timeoutMs,
-						concurrency: cfg.http.concurrency,
-						userAgent: cfg.http.userAgent,
-						signal,
-						proxyConfigured: state.net.proxyConfigured,
-						fetchContent: cfg.verifyContent,
-					},
-				);
-			} else {
-				freshHttpResults = httpPending.map((p) => ({ url: p.url, verdict: "UNCERTAIN", error: "HTTP check disabled", errorKind: "disabled" }));
-			}
-			if (signal.aborted) return [];
-			httpPending.forEach((p, i) => {
-				const r = freshHttpResults[i]!;
-				httpByKey.set(p.key, r);
-				if (r.verdict === "OK" || r.verdict === "NOT_FOUND") {
-					state.httpCache.set(p.key, r);
-				}
+			state.resolvers = new Resolvers({
+				config: state.config,
+				...(state.net ? { dispatcher: state.net.dispatcher, proxyConfigured: state.net.proxyConfigured } : {}),
+				exec: runCommand,
+				agentDir,
+				...(options.allowPrivate ? { allowPrivate: true } : {}),
 			});
-		}
-
-		const httpResults = pending.map((p) => httpByKey.get(p.key)!);
-
-		if (!state.networkWarned && freshHttpResults.length > 0) {
-			const netFailures = freshHttpResults.filter((r) => r.errorKind === "proxy" || r.errorKind === "tls");
-			const allNetwork =
-				freshHttpResults.length >= 3 && freshHttpResults.every((r) => r.errorKind === "network" || r.errorKind === "timeout");
-			if (netFailures.length > 0 || allNetwork) {
-				state.networkWarned = true;
-				const sample = netFailures[0]?.error ?? freshHttpResults[0]?.error ?? "";
-				notify(
-					ctx,
-					`pi-hallucination-guard: HTTP checks are failing (${state.net?.description ?? "no HTTP client"}): ${sample}\nCheck proxy/certificate settings (HTTPS_PROXY / http.proxy / http.useSystemCa). Falling back to LLM judgement.`,
-					"warning",
-				);
-			}
-		}
-
-		// 2. LLM for UNCERTAIN or content verification (when verifyContent is enabled and pageContent was extracted)
-		const needsLlm: { p: ExtractedUrl; http: HttpCheckResult }[] = [];
-		pending.forEach((p, i) => {
-			const http = httpResults[i]!;
-			if (http.verdict === "OK") {
-				if (cfg.verifyContent && http.pageContent) {
-					needsLlm.push({ p, http });
-				} else {
-					const f: UrlFinding = { url: p.url, http, failed: false, reason: describeHttp(http) };
-					findings.set(p.key, f);
-					state.cache.set(p.key, f);
-				}
-			} else if (http.verdict === "NOT_FOUND") {
-				const f: UrlFinding = { url: p.url, http, failed: true, reason: describeHttp(http) };
-				findings.set(p.key, f);
-				state.cache.set(p.key, f);
-			} else {
-				needsLlm.push({ p, http });
-			}
+			state.resolvers.warmUp();
 		});
 
-		if (needsLlm.length > 0) {
-			const resolved = resolveVerifierModel(cfg.verifier, ctx.modelRegistry, ctx.model);
-			if (resolved.warning) warnOnce(ctx, `pi-hallucination-guard: ${resolved.warning}`);
-			const items: VerifyItem[] = needsLlm.map(({ p, http }) => ({
-				url: p.url,
-				httpStatus: http.status,
-				httpError: http.error,
-				...(http.pageContent ? { pageContent: http.pageContent } : {}),
-				context: snippetAround(answer, p.index, p.length),
-			}));
-			const statusSuffix = cfg.decider.enabled ? " & answer…" : "…";
-			setStatus(ctx, `pi-hallucination-guard: asking verifier about ${items.length} URL(s)${statusSuffix}`);
-			const outcome = await verifyWithLlm(items, {
-				model: resolved.model,
-				registry: ctx.modelRegistry,
-				config: cfg.verifier,
-				signal,
-			});
-			if (signal.aborted) return [];
-			if (outcome.error && !/aborted/.test(outcome.error)) warnOnce(ctx, `pi-hallucination-guard: ${outcome.error} (URLs passed unchecked)`);
-			for (const { p, http } of needsLlm) {
-				const llm = outcome.results.get(p.url) ?? { url: p.url, verdict: "UNKNOWN" as const, reason: "no verdict" };
-				const httpPart = describeHttp(http);
-				const failed = llm.verdict === "NOT_EXISTS" || llm.verdict === "CONTRADICTED";
-				const f: UrlFinding = {
-					url: p.url,
-					http,
-					llm,
-					failed,
-					reason: `verifier: ${llm.reason || llm.verdict}${httpPart ? ` (${httpPart})` : ""}`,
-				};
-				findings.set(p.key, f);
-				// Cache existence verdicts (when no pageContent was checked) if decisive.
-				if (llm.verdict !== "UNKNOWN" && !http.pageContent) state.cache.set(p.key, f);
-			}
-		}
-		return candidates.map((c) => findings.get(c.key)).filter((f): f is UrlFinding => !!f);
-	}
+		pi.on("session_shutdown", shutdown);
 
-	async function evaluateAnswer(
-		messages: readonly LooseMessage[],
-		assistantIdx: number,
-		ctx: ExtensionContext,
-		signal: AbortSignal,
-	): Promise<DeciderFinding | undefined> {
-		const decCfg = state.config.decider;
-		const resolved = resolveDeciderModel(decCfg, ctx.modelRegistry);
-		if (resolved.warning) warnOnce(ctx, `pi-hallucination-guard: ${resolved.warning}`);
-		if (!resolved.model) return undefined;
-
-		const turn = extractTurnContext(messages, assistantIdx);
-		const outcome = await evaluateWithDecider(turn, {
-			model: resolved.model,
-			registry: ctx.modelRegistry,
-			config: decCfg,
-			signal,
+		pi.on("before_agent_start", (event, ctx) => {
+			// A new user prompt starts a new rewrite budget. Rewrite continuations never pass here.
+			if (event.messageType === "user") state.rewriteCount = 0;
+			setStatus(ctx, undefined);
 		});
-		if (signal.aborted) return undefined;
-		if (outcome.error && !/aborted/.test(outcome.error)) {
-			warnOnce(ctx, `pi-hallucination-guard: ${outcome.error} (answer passed unchecked)`);
-		}
-		return outcome.finding;
-	}
 
-	pi.on("agent_before_settle", async (event, ctx) => {
-		const cfg = state.config;
-		if ((!cfg.enabled && !cfg.decider.enabled) || event.outcome !== "completed") return undefined;
+		/** Stage 2 judge for the current session model / configuration. */
+		const grounderFor = (ctx: ExtensionContext): Grounder | undefined => {
+			const cfg = state.config.grounding;
+			if (!cfg.enabled) return undefined;
+			const picked = pickGroundingModel(
+				cfg,
+				ctx.modelRegistry,
+				ctx.model,
+				ctx.scopedModels.map((s) => s.model),
+			);
+			if (picked.warning) warnOnce(ctx, `pi-hallucination-guard: ${picked.warning}`);
+			if (!picked.model) {
+				warnOnce(ctx, "pi-hallucination-guard: no model available for grounding; only checking that URLs exist");
+				return undefined;
+			}
+			const key = `${picked.model.provider}/${picked.model.id}`;
+			if (state.grounder?.key !== key) {
+				state.grounder = { key, how: picked.how, grounder: new Grounder({ model: picked.model, registry: ctx.modelRegistry, config: cfg }) };
+			}
+			return state.grounder.grounder;
+		};
 
-		const messages = event.context.contextMessages as unknown as LooseMessage[];
-		const idx = lastAssistantIndex(messages);
-		if (idx < 0) return undefined;
-		const answer = assistantText(messages[idx]);
-		if (!answer.trim()) return undefined;
+		const depsFor = (ctx: ExtensionContext): CheckDeps | undefined => {
+			if (!state.resolvers) return undefined;
+			const grounder = grounderFor(ctx);
+			return {
+				config: state.config,
+				resolvers: state.resolvers,
+				...(grounder ? { judge: (input, signal) => grounder.judge(input, signal) } : {}),
+				...(options.allowPrivate ? { allowPrivate: true } : {}),
+			};
+		};
 
-		const candidates = cfg.enabled
-			? extractUrls(answer, { skipCodeBlocks: cfg.skipCodeBlocks })
-					.filter((u) => skipReason(u.url, cfg.bypassDomains) === undefined)
-					.slice(0, cfg.maxUrls)
-			: [];
-		const runDecider = cfg.decider.enabled;
-		if (candidates.length === 0 && !runDecider) return undefined;
+		const branchMessages = (ctx: ExtensionContext): LooseMessage[] =>
+			ctx.sessionManager
+				.getBranch()
+				.map((e) => ((e as { type?: string }).type === "message" ? (e as unknown as { message: LooseMessage }).message : undefined))
+				.filter((m): m is LooseMessage => m !== undefined);
 
-		// Abort handling: the run's signal (if any) and Esc in the TUI. The agent run has
-		// already finished here, so ctx.signal is usually undefined.
-		const controller = new AbortController();
-		const onAbort = () => controller.abort();
-		ctx.signal?.addEventListener("abort", onAbort, { once: true });
-		if (ctx.signal?.aborted) controller.abort();
-		let unsubscribeInput: (() => void) | undefined;
-		if (ctx.mode === "tui" && ctx.hasUI) {
+		// The check starts while the answer is still being written: URLs are resolved as they appear and
+		// finished paragraphs are judged, so little is left to do when the answer ends.
+		pi.on("message_update", (event, ctx) => {
+			const cfg = state.config;
+			if (!cfg.enabled || !cfg.prefetch || !state.resolvers) return;
+			const text = assistantText(event.message as unknown as LooseMessage);
+			const pf = state.prefetch;
+			if (text.length < pf.scannedLength) {
+				// A new message started.
+				pf.scannedLength = 0;
+				pf.started = { resolved: new Set(), judged: new Set() };
+				pf.context = undefined;
+			}
+			if (text.length - pf.scannedLength < 120) return;
+			pf.scannedLength = text.length;
+			if (!text.includes("://")) return;
+			const deps = depsFor(ctx);
+			if (!deps) return;
 			try {
-				unsubscribeInput = ctx.ui.onTerminalInput((data) => {
-					if (matchesKey(data, "escape")) controller.abort();
-					return undefined;
-				});
+				if (cfg.trustContext && !pf.context) {
+					const messages = branchMessages(ctx);
+					pf.context = new ContextIndex(messages, messages.length, cfg.github.hosts);
+				}
+				speculate(text, pf.context, deps, pf.controller.signal, pf.started);
 			} catch {
-				unsubscribeInput = undefined;
+				// Speculation is an optimisation; the final check does the real work.
 			}
-		}
+		});
 
-		if (candidates.length > 0 && runDecider) {
-			setStatus(ctx, `pi-hallucination-guard: checking ${candidates.length} URL(s) & answer…`);
-		} else if (candidates.length > 0) {
-			setStatus(ctx, `pi-hallucination-guard: checking ${candidates.length} URL(s)…`);
-		} else {
-			setStatus(ctx, "pi-hallucination-guard: checking answer with decider…");
-		}
+		pi.on("agent_before_settle", async (event, ctx) => {
+			const cfg = state.config;
+			if (!cfg.enabled || event.outcome !== "completed") return undefined;
+			const deps = depsFor(ctx);
+			if (!deps) return undefined;
 
-		try {
-			const [findings, deciderFinding] = await Promise.all([
-				candidates.length > 0 ? evaluate(candidates, answer, ctx, controller.signal) : Promise.resolve([]),
-				runDecider ? evaluateAnswer(messages, idx, ctx, controller.signal) : Promise.resolve(undefined),
-			]);
-			if (controller.signal.aborted) return undefined;
+			const messages = event.context.contextMessages as unknown as LooseMessage[];
+			const idx = lastAssistantIndex(messages);
+			if (idx < 0) return undefined;
+			const answer = assistantText(messages[idx]);
+			if (!answer.trim()) return undefined;
+			const count = selectUrls(answer, deps).candidates.length;
+			if (count === 0) return undefined;
 
-			const failedUrls = findings.filter((f) => f.failed);
-			const failedDecider = deciderFinding?.failed ? deciderFinding : undefined;
-			if (failedUrls.length === 0 && !failedDecider) return undefined;
+			// The run has ended, so ctx.signal is usually undefined: Esc in the TUI is the way to cancel.
+			const controller = new AbortController();
+			const onAbort = () => controller.abort();
+			ctx.signal?.addEventListener("abort", onAbort, { once: true });
+			if (ctx.signal?.aborted) controller.abort();
+			let unsubscribeInput: (() => void) | undefined;
+			if (ctx.mode === "tui" && ctx.hasUI) {
+				try {
+					unsubscribeInput = ctx.ui.onTerminalInput((data) => {
+						if (matchesKey(data, "escape")) controller.abort();
+						return undefined;
+					});
+				} catch {
+					unsubscribeInput = undefined;
+				}
+			}
+			setStatus(ctx, `citations: checking ${count} URL(s)… (Esc to skip)`);
 
-			const urlRewrite = failedUrls.length > 0 && cfg.mode === "rewrite" && state.rewriteCount < cfg.maxRewrites;
-			const urlWarn = failedUrls.length > 0 && !urlRewrite;
-			const deciderRewrite =
-				!!failedDecider && cfg.decider.mode === "rewrite" && state.deciderRewriteCount < cfg.decider.maxRewrites;
-			const deciderWarn = !!failedDecider && !deciderRewrite;
+			let report: CheckReport;
+			try {
+				report = await checkAnswer(answer, messages, idx, deps, controller.signal);
+			} finally {
+				ctx.signal?.removeEventListener("abort", onAbort);
+				unsubscribeInput?.();
+			}
+			if (controller.signal.aborted) {
+				setStatus(ctx, undefined);
+				return undefined;
+			}
+			state.last = report;
+			const grounderError = state.grounder?.grounder.lastError;
+			if (grounderError) warnOnce(ctx, `pi-hallucination-guard: ${grounderError} (statements passed unchecked)`);
 
-			if (urlWarn) notify(ctx, buildWarning(failedUrls), "warning");
-			if (deciderWarn && failedDecider) notify(ctx, buildDeciderWarning(failedDecider), "warning");
+			const outcome = classify(report.findings);
+			const todo = actionable(outcome, cfg.unverified);
+			const rewrite = todo.length > 0 && cfg.mode === "rewrite" && state.rewriteCount < cfg.maxRewrites;
+			void trace({
+				event: "check",
+				ms: report.ms,
+				timedOut: report.timedOut,
+				model: state.grounder?.key,
+				action: rewrite ? "rewrite" : todo.length > 0 ? "warn" : "pass",
+				findings: report.findings.map((f) => ({ ...slim(f), ms: f.evidence.ms, groundMs: f.grounding?.ms, passes: f.grounding?.passes })),
+				skipped: report.skipped,
+			});
+			setStatus(ctx, buildStatus(report));
 
-			if (urlRewrite || deciderRewrite) {
-				if (urlRewrite) state.rewriteCount++;
-				if (deciderRewrite) state.deciderRewriteCount++;
-				const rewriteParts: string[] = [];
-				if (urlRewrite) rewriteParts.push(buildRewriteMessage(failedUrls));
-				if (deciderRewrite && failedDecider) rewriteParts.push(buildDeciderRewriteMessage(failedDecider));
+			const showUnverified = cfg.unverified === "warn" ? outcome.unverified.length > 0 : cfg.unverified === "agent" && outcome.needLogin.length > 0;
+			if (todo.length === 0 && !showUnverified) return undefined;
 
+			if (rewrite) {
+				state.rewriteCount++;
 				return {
 					entries: [
 						...event.entries,
@@ -407,36 +297,90 @@ export default function piHallucinationGuard(pi: ExtensionAPI): void {
 							type: "custom_message" as const,
 							customType: CUSTOM_TYPE,
 							display: true,
-							content: rewriteParts.join("\n\n"),
-							details: {
-								...(urlRewrite ? { failed: failedUrls, attempt: state.rewriteCount } : {}),
-								...(deciderRewrite && failedDecider
-									? { decider: failedDecider, deciderAttempt: state.deciderRewriteCount }
-									: {}),
-							},
+							content: buildRewriteMessage(outcome, cfg.unverified),
+							details: { findings: todo.map(slim), attempt: state.rewriteCount },
 						},
 					],
 					continue: true,
 				};
 			}
 
+			notify(ctx, buildWarning(outcome, cfg.unverified, report.findings.length), "warning");
 			return {
 				entries: [
 					...event.entries,
 					{
 						type: "custom" as const,
 						customType: CUSTOM_TYPE,
-						data: {
-							...(failedUrls.length > 0 ? { failed: failedUrls, rewrites: state.rewriteCount } : {}),
-							...(failedDecider ? { decider: failedDecider, deciderRewrites: state.deciderRewriteCount } : {}),
-						},
+						data: { findings: report.findings.filter((f) => f.status !== "ok").map(slim), rewrites: state.rewriteCount },
 					},
 				],
 			};
-		} finally {
-			ctx.signal?.removeEventListener("abort", onAbort);
-			unsubscribeInput?.();
-			setStatus(ctx, undefined);
-		}
-	});
+		});
+
+		pi.registerCommand(COMMAND, {
+			description: "Citation check: status | check (re-check the last answer) | login <url> (browser sign-in)",
+			getArgumentCompletions: (prefix: string) => {
+				const items = ["status", "check", "login "].filter((v) => v.startsWith(prefix)).map((v) => ({ value: v, label: v.trim() }));
+				return items.length > 0 ? items : null;
+			},
+			handler: async (args, ctx) => {
+				const [sub = "status", ...rest] = args.trim().split(/\s+/).filter(Boolean);
+				const cfg = state.config;
+				if (!state.resolvers) {
+					say(ctx, `pi-hallucination-guard is disabled ("enabled": false in ${state.configPath})`, "info");
+					return;
+				}
+				if (sub === "login") {
+					const url = rest[0];
+					if (!url || !/^https?:\/\//i.test(url)) {
+						say(ctx, `usage: /${COMMAND} login https://site.example/`, "warning");
+						return;
+					}
+					say(ctx, "pi-hallucination-guard: a browser window is opening. Sign in, then close the window.", "info");
+					try {
+						await state.resolvers.browser.login(url);
+						state.resolvers.clear();
+						say(ctx, cfg.browser.enabled ? "pi-hallucination-guard: sign-in saved." : 'pi-hallucination-guard: sign-in saved. Set "browser": { "enabled": true } to use it.', "info");
+					} catch (err) {
+						say(ctx, `pi-hallucination-guard: ${err instanceof Error ? err.message : String(err)}`, "error");
+					}
+					return;
+				}
+				if (sub === "check") {
+					const messages = branchMessages(ctx);
+					const idx = lastAssistantIndex(messages);
+					const deps = depsFor(ctx);
+					if (idx < 0 || !deps) {
+						say(ctx, "pi-hallucination-guard: no answer to check", "info");
+						return;
+					}
+					setStatus(ctx, "citations: checking…");
+					const report = await checkAnswer(assistantText(messages[idx]), messages, idx, deps, new AbortController().signal);
+					state.last = report;
+					setStatus(ctx, report.findings.length > 0 ? buildStatus(report) : undefined);
+					say(ctx, buildFullReport(report), report.findings.some((f) => f.failed) ? "warning" : "info");
+					return;
+				}
+
+				const grounder = grounderFor(ctx);
+				const ghToken = cfg.github.enabled ? await state.resolvers.github.token("github.com") : undefined;
+				const sites = cfg.atlassian.sites.map((s) => `${s.host} (${state.resolvers!.atlassian.tokenFor(s) ? "token found" : "no token: anonymous"})`);
+				const lines = [
+					`pi-hallucination-guard — config: ${state.configPath}`,
+					`mode: ${cfg.mode} (max ${cfg.maxRewrites} rewrite(s)) · unverified: ${cfg.unverified} · budget: ${cfg.timeoutMs} ms`,
+					`stage 2 (grounding): ${grounder ? `${grounder.modelLabel} (${state.grounder?.how}), thinking ${cfg.grounding.thinking}` : "off"}`,
+					`http: ${state.net?.description ?? "unavailable"}`,
+					`github: ${!cfg.github.enabled ? "off" : ghToken ? `token found${cfg.github.hosts.length ? `; enterprise hosts: ${cfg.github.hosts.join(", ")}` : ""}` : "no token (run `gh auth login`): public pages only"}`,
+					`atlassian: ${!cfg.atlassian.enabled ? "off" : sites.length ? sites.join("; ") : "no sites configured: public instances only"}`,
+					`commands: ${cfg.commands.length ? cfg.commands.map((c) => `${c.command} ← ${c.match.join(", ")}`).join("; ") : "none"}`,
+					`browser: ${cfg.browser.enabled ? (state.resolvers.browser.executable ?? "no Chrome / Edge found") : "off"}`,
+					...(state.last ? ["", buildFullReport(state.last)] : []),
+				];
+				say(ctx, lines.join("\n"), "info");
+			},
+		});
+	};
 }
+
+export default createGuard();

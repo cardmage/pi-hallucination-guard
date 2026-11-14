@@ -8,7 +8,7 @@ import {
 	maskProxyUrl,
 	validateProxyUrl,
 } from "../src/dispatcher.ts";
-import { checkUrl } from "../src/http-check.ts";
+import { resolveHttp } from "../src/resolvers/http.ts";
 import type { HttpConfig } from "../src/types.ts";
 import { isolateProxyEnv, type ProxyServer, startProxy, startTargetServer, type TargetServer } from "./helpers/servers.ts";
 
@@ -74,8 +74,8 @@ describe("createDispatcher", () => {
 		try {
 			await withDispatcher(http({ proxy: "none" }), async (b) => {
 				expect(b.mode).toBe("none");
-				const r = await checkUrl(`${target.url}/ok`, { dispatcher: b.dispatcher, timeoutMs: 3000, concurrency: 1 });
-				expect(r.verdict).toBe("OK");
+				const r = await resolveHttp(`${target.url}/ok`, { dispatcher: b.dispatcher, timeoutMs: 3000, wantContent: false });
+				expect(r.existence).toBe("exists");
 				expect(proxy.hits).toHaveLength(0);
 			});
 		} finally {
@@ -87,8 +87,8 @@ describe("createDispatcher", () => {
 		await withDispatcher(http({ proxy: "env" }), async (b) => {
 			expect(b.proxyConfigured).toBe(false);
 			expect(b.description).toContain("direct");
-			const r = await checkUrl(`${target.url}/ok`, { dispatcher: b.dispatcher, timeoutMs: 3000, concurrency: 1 });
-			expect(r.verdict).toBe("OK");
+			const r = await resolveHttp(`${target.url}/ok`, { dispatcher: b.dispatcher, timeoutMs: 3000, wantContent: false });
+			expect(r.existence).toBe("exists");
 		});
 	});
 
@@ -97,8 +97,8 @@ describe("createDispatcher", () => {
 		expect(ca === undefined || (Array.isArray(ca) && ca.length > 0)).toBe(true);
 		if (ca) expect(new Set(ca).size).toBe(ca.length);
 		await withDispatcher(http({ useSystemCa: true }), async (b) => {
-			const r = await checkUrl(`${target.url}/ok`, { dispatcher: b.dispatcher, timeoutMs: 3000, concurrency: 1 });
-			expect(r.verdict).toBe("OK");
+			const r = await resolveHttp(`${target.url}/ok`, { dispatcher: b.dispatcher, timeoutMs: 3000, wantContent: false });
+			expect(r.existence).toBe("exists");
 		});
 	});
 });
@@ -115,10 +115,10 @@ describe("proxy routing", () => {
 	it("proxy URL: requests go through the proxy and statuses pass through", async () => {
 		await withDispatcher(http({ proxy: proxy.url }), async (b) => {
 			expect(b.mode).toBe("url");
-			const ok = await checkUrl(`${target.url}/ok`, { dispatcher: b.dispatcher, timeoutMs: 3000, concurrency: 1, proxyConfigured: true });
-			const missing = await checkUrl(`${target.url}/missing`, { dispatcher: b.dispatcher, timeoutMs: 3000, concurrency: 1, proxyConfigured: true });
-			expect(ok).toMatchObject({ verdict: "OK", status: 200 });
-			expect(missing).toMatchObject({ verdict: "NOT_FOUND", status: 404 });
+			const ok = await resolveHttp(`${target.url}/ok`, { dispatcher: b.dispatcher, timeoutMs: 3000, wantContent: false, proxyConfigured: true });
+			const missing = await resolveHttp(`${target.url}/missing`, { dispatcher: b.dispatcher, timeoutMs: 3000, wantContent: false, proxyConfigured: true });
+			expect(ok).toMatchObject({ existence: "exists", status: 200 });
+			expect(missing).toMatchObject({ existence: "missing", status: 404 });
 			expect(proxy.hits.length).toBeGreaterThanOrEqual(2);
 			expect(proxy.hits.some((h) => h.target.includes("/ok"))).toBe(true);
 		});
@@ -126,15 +126,15 @@ describe("proxy routing", () => {
 
 	it("proxy URL + noProxy: listed hosts connect directly", async () => {
 		await withDispatcher(http({ proxy: proxy.url, noProxy: ["127.0.0.1"] }), async (b) => {
-			const r = await checkUrl(`${target.url}/ok`, { dispatcher: b.dispatcher, timeoutMs: 3000, concurrency: 1 });
-			expect(r.verdict).toBe("OK");
+			const r = await resolveHttp(`${target.url}/ok`, { dispatcher: b.dispatcher, timeoutMs: 3000, wantContent: false });
+			expect(r.existence).toBe("exists");
 			expect(proxy.hits).toHaveLength(0);
 		});
 	});
 
 	it("noProxy accepts host:port entries", async () => {
 		await withDispatcher(http({ proxy: proxy.url, noProxy: [`127.0.0.1:${target.port}`] }), async (b) => {
-			await checkUrl(`${target.url}/ok`, { dispatcher: b.dispatcher, timeoutMs: 3000, concurrency: 1 });
+			await resolveHttp(`${target.url}/ok`, { dispatcher: b.dispatcher, timeoutMs: 3000, wantContent: false });
 			expect(proxy.hits).toHaveLength(0);
 		});
 	});
@@ -143,8 +143,8 @@ describe("proxy routing", () => {
 		process.env.HTTP_PROXY = proxy.url;
 		await withDispatcher(http({ proxy: "env" }), async (b) => {
 			expect(b.proxyConfigured).toBe(true);
-			const r = await checkUrl(`${target.url}/ok`, { dispatcher: b.dispatcher, timeoutMs: 3000, concurrency: 1 });
-			expect(r.verdict).toBe("OK");
+			const r = await resolveHttp(`${target.url}/ok`, { dispatcher: b.dispatcher, timeoutMs: 3000, wantContent: false });
+			expect(r.existence).toBe("exists");
 			expect(proxy.hits.some((h) => h.type === "forward")).toBe(true);
 		});
 	});
@@ -155,13 +155,13 @@ describe("proxy routing", () => {
 		process.env.HTTPS_PROXY = proxy.url;
 		await withDispatcher(http({ proxy: "env" }), async (b) => {
 			expect(b.description).toContain(`127.0.0.1:${proxy.port}`);
-			const r = await checkUrl("https://docs.cg-test-target.com/page", {
+			const r = await resolveHttp("https://docs.cg-test-target.com/page", {
 				dispatcher: b.dispatcher,
 				timeoutMs: 3000,
-				concurrency: 1,
+				wantContent: false,
 				proxyConfigured: true,
 			});
-			expect(r).toMatchObject({ verdict: "UNCERTAIN", errorKind: "proxy" });
+			expect(r).toMatchObject({ existence: "unknown" });
 			expect(proxy.hits.some((h) => h.type === "connect" && h.target === "docs.cg-test-target.com:443")).toBe(true);
 		});
 	});
@@ -170,7 +170,7 @@ describe("proxy routing", () => {
 		process.env.HTTP_PROXY = proxy.url;
 		process.env.NO_PROXY = "127.0.0.1";
 		await withDispatcher(http({ proxy: "env" }), async (b) => {
-			await checkUrl(`${target.url}/ok`, { dispatcher: b.dispatcher, timeoutMs: 3000, concurrency: 1 });
+			await resolveHttp(`${target.url}/ok`, { dispatcher: b.dispatcher, timeoutMs: 3000, wantContent: false });
 			expect(proxy.hits).toHaveLength(0);
 		});
 	});
@@ -188,15 +188,15 @@ describe("proxy authentication", () => {
 
 	it("407 (forward, http target) → UNCERTAIN(proxy)", async () => {
 		await withDispatcher(http({ proxy: proxy.url }), async (b) => {
-			const r = await checkUrl(`${target.url}/ok`, { dispatcher: b.dispatcher, timeoutMs: 3000, concurrency: 1, proxyConfigured: true });
-			expect(r).toMatchObject({ verdict: "UNCERTAIN", errorKind: "proxy" });
+			const r = await resolveHttp(`${target.url}/ok`, { dispatcher: b.dispatcher, timeoutMs: 3000, wantContent: false, proxyConfigured: true });
+			expect(r).toMatchObject({ existence: "unknown" });
 		});
 	});
 
 	it("407 (CONNECT, https target) → UNCERTAIN(proxy)", async () => {
 		await withDispatcher(http({ proxy: proxy.url }), async (b) => {
-			const r = await checkUrl("https://secure.cg-test-target.com/", { dispatcher: b.dispatcher, timeoutMs: 3000, concurrency: 1, proxyConfigured: true });
-			expect(r).toMatchObject({ verdict: "UNCERTAIN", errorKind: "proxy" });
+			const r = await resolveHttp("https://secure.cg-test-target.com/", { dispatcher: b.dispatcher, timeoutMs: 3000, wantContent: false, proxyConfigured: true });
+			expect(r).toMatchObject({ existence: "unknown" });
 		});
 	});
 
@@ -204,8 +204,8 @@ describe("proxy authentication", () => {
 		const url = proxy.url.replace("http://", "http://bob:s3cret@");
 		await withDispatcher(http({ proxy: url }), async (b) => {
 			expect(b.description).not.toContain("s3cret");
-			const r = await checkUrl(`${target.url}/ok`, { dispatcher: b.dispatcher, timeoutMs: 3000, concurrency: 1, proxyConfigured: true });
-			expect(r).toMatchObject({ verdict: "OK", status: 200 });
+			const r = await resolveHttp(`${target.url}/ok`, { dispatcher: b.dispatcher, timeoutMs: 3000, wantContent: false, proxyConfigured: true });
+			expect(r).toMatchObject({ existence: "exists", status: 200 });
 			expect(proxy.hits.some((h) => h.auth === auth)).toBe(true);
 		});
 	});

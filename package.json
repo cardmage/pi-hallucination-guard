@@ -1,54 +1,58 @@
 {
-  "name": "pi-hallucination-guard",
-  "version": "0.1.0",
-  "description": "Pi extension that verifies URLs and detects hallucinated answers (HTTP check, verifier LLM, and local decider model).",
-  "type": "module",
-  "license": "MIT",
-  "repository": {
-    "type": "git",
-    "url": "git+https://github.com/cardmage/pi-hallucination-guard.git"
-  },
-  "keywords": [
-    "pi-package",
-    "pi",
-    "pi-extension",
-    "citation",
-    "hallucination",
-    "url"
-  ],
-  "pi": {
-    "extensions": [
-      "./src/index.ts"
-    ]
-  },
-  "files": [
-    "src",
-    "README.md",
-    "README.ko.md",
-    "LICENSE"
-  ],
-  "engines": {
-    "node": ">=22.19.0"
-  },
-  "scripts": {
-    "typecheck": "tsc --noEmit",
-    "test": "vitest run",
-    "check": "tsc --noEmit && vitest run"
-  },
-  "peerDependencies": {
-    "@earendil-works/pi-ai": "*",
-    "@earendil-works/pi-coding-agent": "*",
-    "@earendil-works/pi-tui": "*"
-  },
-  "dependencies": {
-    "undici": "^8.12.3"
-  },
-  "devDependencies": {
-    "@earendil-works/pi-ai": "^1.4.0",
-    "@earendil-works/pi-coding-agent": "^1.4.0",
-    "@earendil-works/pi-tui": "^1.4.0",
-    "@types/node": "^22.20.5",
-    "typescript": "^5.9.3",
-    "vitest": "^4.1.12"
-  }
+	"name": "pi-hallucination-guard",
+	"version": "0.1.0",
+	"description": "Pi extension that checks the URLs an answer cites: that they exist (HTTP, gh, Jira/Confluence, browser, MCP results) and that the page supports the statement.",
+	"type": "module",
+	"license": "MIT",
+	"repository": {
+		"type": "git",
+		"url": "git+https://github.com/cardmage/pi-hallucination-guard.git"
+	},
+	"keywords": [
+		"pi-package",
+		"pi",
+		"pi-extension",
+		"citation",
+		"grounding",
+		"hallucination",
+		"url",
+		"github",
+		"jira",
+		"confluence"
+	],
+	"pi": {
+		"extensions": [
+			"./src/index.ts"
+		]
+	},
+	"files": [
+		"src",
+		"README.md",
+		"README.ko.md",
+		"LICENSE"
+	],
+	"engines": {
+		"node": ">=22.19.0"
+	},
+	"scripts": {
+		"typecheck": "tsc --noEmit",
+		"test": "vitest run",
+		"check": "tsc --noEmit && vitest run"
+	},
+	"peerDependencies": {
+		"@earendil-works/pi-ai": "*",
+		"@earendil-works/pi-coding-agent": "*",
+		"@earendil-works/pi-tui": "*"
+	},
+	"dependencies": {
+		"undici": "^8.12.3"
+	},
+	"devDependencies": {
+		"@earendil-works/pi-ai": "^1.4.0",
+		"@earendil-works/pi-coding-agent": "^1.4.0",
+		"@earendil-works/pi-tui": "^1.4.0",
+		"@types/node": "^22.20.5",
+		"typescript": "^5.9.3",
+		"vitest": "^4.1.12"
+	}
 }

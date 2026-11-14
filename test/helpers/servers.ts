@@ -96,6 +96,49 @@ export async function startTargetServer(): Promise<TargetServer> {
 	};
 }
 
+export interface RouteServer {
+	url: string;
+	port: number;
+	hits: { method: string; path: string; headers: http.IncomingHttpHeaders }[];
+	close(): Promise<void>;
+}
+
+export type Route = { status?: number; headers?: Record<string, string>; body?: string | Buffer } | undefined;
+
+/** A server whose answers come from `route(path, request)`. Unknown paths answer 404. */
+export async function startRouteServer(route: (path: string, req: http.IncomingMessage) => Route): Promise<RouteServer> {
+	const hits: RouteServer["hits"] = [];
+	const sockets = new Set<net.Socket>();
+	const server = http.createServer((req, res) => {
+		const path = req.url ?? "/";
+		hits.push({ method: req.method ?? "GET", path, headers: req.headers });
+		const r = route(path, req);
+		if (!r) {
+			res.writeHead(404, { "content-type": "text/plain" });
+			res.end("not found");
+			return;
+		}
+		res.writeHead(r.status ?? 200, { "content-type": "text/html; charset=utf-8", ...r.headers });
+		res.end(r.body ?? "");
+	});
+	server.on("connection", (sock) => {
+		sockets.add(sock);
+		sock.on("close", () => sockets.delete(sock));
+	});
+	await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+	const port = (server.address() as AddressInfo).port;
+	return {
+		url: `http://127.0.0.1:${port}`,
+		port,
+		hits,
+		close: () =>
+			new Promise<void>((r) => {
+				for (const sock of sockets) sock.destroy();
+				server.close(() => r());
+			}),
+	};
+}
+
 export interface ProxyServer {
 	url: string;
 	port: number;

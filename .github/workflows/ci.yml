@@ -21,3 +21,6 @@ jobs:
           cache: npm
       - run: npm ci
       - run: npm run check
+        env:
+          # Hosted Linux runners cannot start a sandboxed Chrome.
+          GUARD_SKIP_BROWSER: ${{ runner.os == 'Linux' && '1' || '' }}
