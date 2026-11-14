@@ -11,7 +11,13 @@ import { type Route, type RouteServer, startRouteServer } from "./helpers/server
 const RETRY_PAGE = `<html><head><title>Retry guide</title></head><body><main><p>${"The client retries 7 times by default. ".repeat(10)}</p></main></body></html>`;
 
 let server: RouteServer;
+let savedToken: string | undefined;
 beforeAll(async () => {
+	// The extension asks `gh` for a token at session start and in `/citation-guard status`. A token in
+	// the environment keeps these tests independent of whether, and how fast, the machine's gh answers.
+	// No test here resolves a GitHub URL, so the placeholder is never sent anywhere.
+	savedToken = process.env.GH_TOKEN;
+	process.env.GH_TOKEN = "test-token-not-used";
 	server = await startRouteServer((path): Route => {
 		if (path === "/retry") return { body: RETRY_PAGE };
 		if (path === "/private") return { status: 401 };
@@ -20,6 +26,8 @@ beforeAll(async () => {
 });
 afterAll(async () => {
 	await server.close();
+	if (savedToken === undefined) delete process.env.GH_TOKEN;
+	else process.env.GH_TOKEN = savedToken;
 });
 
 type Handler = (event: Record<string, unknown>, ctx: unknown) => unknown;
