@@ -10,147 +10,138 @@ describe("validateConfig", () => {
 		expect(validateConfig({})).toEqual({ config: defaultConfig(), warnings: [] });
 	});
 
-	it("merges partial config onto defaults, including nested sections", () => {
+	it("merges a partial config onto the defaults, section by section", () => {
 		const { config, warnings } = validateConfig({
 			mode: "warn",
-			verifier: { model: "gpt-x" },
+			unverified: "agent",
 			http: { proxy: "http://proxy:8080", noProxy: [".corp.com", " "] },
-			decider: {
-				enabled: true,
-				mode: "warn",
-				maxRewrites: 2,
-				provider: "llama.cpp",
-				model: "pplx-decider-v1.1-27b",
-				threshold: 0.85,
-				timeoutMs: 20000,
-				instructions: "Custom check",
-			},
+			github: { hosts: ["GHE.Corp.com"] },
+			grounding: { provider: "anthropic", model: "claude-haiku-5-5", maxChars: 8000, thinking: "low" },
+			browser: { enabled: true, hosts: ["wiki.corp.com"] },
 		});
 		expect(warnings).toEqual([]);
 		expect(config.mode).toBe("warn");
+		expect(config.unverified).toBe("agent");
 		expect(config.maxRewrites).toBe(1);
-		expect(config.verifier).toEqual({ ...defaultConfig().verifier, model: "gpt-x" });
-		expect(config.http.proxy).toBe("http://proxy:8080");
-		expect(config.http.noProxy).toEqual([".corp.com"]);
-		expect(config.http.timeoutMs).toBe(8000);
-		expect(config.decider).toEqual({
-			enabled: true,
-			mode: "warn",
-			maxRewrites: 2,
-			provider: "llama.cpp",
-			model: "pplx-decider-v1.1-27b",
-			threshold: 0.85,
-			timeoutMs: 20000,
-			instructions: "Custom check",
-		});
+		expect(config.http).toEqual({ ...defaultConfig().http, proxy: "http://proxy:8080", noProxy: [".corp.com"] });
+		expect(config.github.hosts).toEqual(["ghe.corp.com"]);
+		expect(config.grounding).toEqual({ ...defaultConfig().grounding, provider: "anthropic", model: "claude-haiku-5-5", maxChars: 8000, thinking: "low" });
+		expect(defaultConfig().grounding.thinking).toBe("off");
+		expect(config.browser).toEqual({ ...defaultConfig().browser, enabled: true, hosts: ["wiki.corp.com"] });
 	});
 
-	it("falls back to defaults for invalid enums and types, with warnings", () => {
+	it("reads Atlassian sites and never accepts a token in the file", () => {
 		const { config, warnings } = validateConfig({
-			mode: "block",
-			maxRewrites: -1,
-			maxUrls: "10",
-			enabled: "yes",
-			bypassDomains: [1, 2],
-			verifier: { thinking: "ultra", timeoutMs: 1.5 },
-			http: "fast",
-			decider: {
-				enabled: "true",
-				mode: "invalid",
-				threshold: 0,
-				maxRewrites: 99,
+			atlassian: {
+				sites: [
+					{ host: "https://MyCorp.atlassian.net/wiki", email: "me@corp.com", tokenEnv: "ATLASSIAN_API_TOKEN" },
+					{ host: "wiki.corp.com", tokenEnv: "CONFLUENCE_PAT", token: "secret" },
+					{ email: "x@y.z" },
+					"nonsense",
+				],
 			},
 		});
-		const d = defaultConfig();
-		expect(config.mode).toBe(d.mode);
-		expect(config.maxRewrites).toBe(d.maxRewrites);
-		expect(config.maxUrls).toBe(d.maxUrls);
-		expect(config.enabled).toBe(true);
-		expect(config.bypassDomains).toEqual([]);
-		expect(config.verifier.thinking).toBe("low");
-		expect(config.verifier.timeoutMs).toBe(30000);
-		expect(config.http).toEqual(d.http);
-		expect(config.decider).toEqual(d.decider);
-		expect(warnings.length).toBe(12);
-		expect(warnings.join("\n")).toContain('"mode"');
-		expect(warnings.join("\n")).toContain('"verifier.thinking"');
-		expect(warnings.join("\n")).toContain('"decider.threshold"');
+		expect(config.atlassian.sites).toEqual([
+			{ host: "mycorp.atlassian.net", email: "me@corp.com", tokenEnv: "ATLASSIAN_API_TOKEN" },
+			{ host: "wiki.corp.com", email: null, tokenEnv: "CONFLUENCE_PAT" },
+		]);
+		expect(JSON.stringify(config)).not.toContain("secret");
+		expect(warnings.some((w) => w.includes("tokenEnv"))).toBe(true);
+		expect(warnings.some((w) => w.includes('"host" is required'))).toBe(true);
+		expect(warnings.some((w) => w.includes("atlassian.sites[3]"))).toBe(true);
 	});
 
-	it("accepts null and empty strings for nullable fields", () => {
-		const { config } = validateConfig({ verifier: { provider: null, systemPrompt: "  " }, http: { userAgent: "UA/1" } });
-		expect(config.verifier.provider).toBeNull();
-		expect(config.verifier.systemPrompt).toBeNull();
-		expect(config.http.userAgent).toBe("UA/1");
+	it("reads command rules and drops incomplete ones", () => {
+		const { config, warnings } = validateConfig({
+			commands: [
+				{ match: ["wiki.corp.com"], command: "corp-fetch" },
+				{ match: ["*.corp.com/docs"], command: "node", args: ["fetch.js", "{url}"], timeoutMs: 3000 },
+				{ command: "no-match" },
+			],
+		});
+		expect(config.commands).toEqual([
+			{ match: ["wiki.corp.com"], command: "corp-fetch", args: ["{url}"], timeoutMs: 10000 },
+			{ match: ["*.corp.com/docs"], command: "node", args: ["fetch.js", "{url}"], timeoutMs: 3000 },
+		]);
+		expect(warnings).toHaveLength(1);
+	});
+
+	it("maps the 0.1 settings: verifier → grounding, verifyContent → grounding.enabled, decider → ignored", () => {
+		const { config, warnings } = validateConfig({
+			verifyContent: false,
+			verifier: { provider: "openai", model: "gpt-x", timeoutMs: 5000 },
+			decider: { enabled: true },
+		});
+		expect(config.grounding.enabled).toBe(false);
+		expect(config.grounding.provider).toBe("openai");
+		expect(config.grounding.model).toBe("gpt-x");
+		expect(config.grounding.timeoutMs).toBe(5000);
+		expect(warnings).toEqual([expect.stringContaining('"decider" was removed')]);
+		// The new names win over the old ones.
+		const both = validateConfig({ verifyContent: false, verifier: { model: "old" }, grounding: { enabled: true, model: "new" } });
+		expect(both.config.grounding.enabled).toBe(true);
+		expect(both.config.grounding.model).toBe("new");
+	});
+
+	it("falls back to defaults for invalid values and reports each one", () => {
+		const { config, warnings } = validateConfig({
+			enabled: "yes",
+			mode: "block",
+			maxRewrites: -1,
+			maxUrls: 0,
+			timeoutMs: 10,
+			unverified: "ask",
+			bypassDomains: "a.com",
+			http: { timeoutMs: 1, concurrency: 0, proxy: "" },
+			grounding: { thinking: "ultra", concurrency: 99 },
+			github: [],
+		});
+		expect(config).toEqual(defaultConfig());
+		expect(warnings).toHaveLength(13);
 	});
 
 	it("rejects a non-object root", () => {
-		const r = validateConfig([1, 2]);
-		expect(r.config).toEqual(defaultConfig());
-		expect(r.warnings).toHaveLength(1);
+		expect(validateConfig([]).warnings).toHaveLength(1);
+		expect(validateConfig("x").config).toEqual(defaultConfig());
 	});
 });
 
 describe("parseConfigText", () => {
-	it("handles UTF-8 BOM", () => {
-		const r = parseConfigText('\uFEFF{"mode":"warn"}');
-		expect(r.warnings).toEqual([]);
-		expect(r.config.mode).toBe("warn");
+	it("tolerates a BOM, CRLF and empty text", () => {
+		expect(parseConfigText('﻿{\r\n  "mode": "warn"\r\n}\r\n').config.mode).toBe("warn");
+		expect(parseConfigText("").warnings).toEqual([]);
+		expect(parseConfigText("  \n").config).toEqual(defaultConfig());
 	});
 
-	it("handles CRLF line endings", () => {
-		const r = parseConfigText('{\r\n  "maxUrls": 5,\r\n  "http": {\r\n    "enabled": false\r\n  }\r\n}\r\n');
-		expect(r.warnings).toEqual([]);
-		expect(r.config.maxUrls).toBe(5);
-		expect(r.config.http.enabled).toBe(false);
-	});
-
-	it("returns defaults with a warning on invalid JSON", () => {
-		const r = parseConfigText("{ mode: warn ");
+	it("reports invalid JSON and uses defaults", () => {
+		const r = parseConfigText("{ mode: warn }");
 		expect(r.config).toEqual(defaultConfig());
-		expect(r.warnings[0]).toMatch(/invalid JSON/);
-	});
-
-	it("treats an empty file as defaults", () => {
-		expect(parseConfigText("  \n")).toEqual({ config: defaultConfig(), warnings: [] });
+		expect(r.warnings[0]).toContain("invalid JSON");
 	});
 });
 
 describe("loadConfig", () => {
 	let dir: string;
 	beforeAll(async () => {
-		dir = await mkdtemp(join(tmpdir(), "cg-config-"));
+		dir = await mkdtemp(join(tmpdir(), "guard-config-"));
 	});
 	afterAll(async () => {
 		await rm(dir, { recursive: true, force: true });
 	});
 
-	it("builds the path with the platform separator", () => {
-		expect(getConfigPath(dir)).toBe(join(dir, "pi-hallucination-guard.json"));
-	});
-
-	it("falls back to legacy pi-guard.json if it exists and new file does not", async () => {
-		const legacyDir = await mkdtemp(join(tmpdir(), "cg-legacy-"));
-		try {
-			await writeFile(join(legacyDir, "pi-guard.json"), "{}");
-			expect(getConfigPath(legacyDir)).toBe(join(legacyDir, "pi-guard.json"));
-		} finally {
-			await rm(legacyDir, { recursive: true, force: true });
-		}
-	});
-
-	it("missing file → defaults, no warnings", async () => {
+	it("uses defaults without warnings when the file is missing", async () => {
 		const r = await loadConfig(join(dir, "nope.json"));
 		expect(r).toEqual({ config: defaultConfig(), warnings: [], found: false });
 	});
 
-	it("reads a BOM + CRLF file from disk", async () => {
-		const p = getConfigPath(dir);
-		await writeFile(p, Buffer.from('\uFEFF{\r\n"mode": "warn",\r\n"bypassDomains": ["*.corp.com"]\r\n}\r\n', "utf8"));
-		const r = await loadConfig(p);
+	it("reads a file and prefers the current file name over the legacy one", async () => {
+		expect(getConfigPath(dir)).toBe(join(dir, "pi-hallucination-guard.json"));
+		await writeFile(join(dir, "pi-guard.json"), '{"mode":"warn"}');
+		expect(getConfigPath(dir)).toBe(join(dir, "pi-guard.json"));
+		await writeFile(join(dir, "pi-hallucination-guard.json"), '{"maxUrls":5}');
+		expect(getConfigPath(dir)).toBe(join(dir, "pi-hallucination-guard.json"));
+		const r = await loadConfig(getConfigPath(dir));
 		expect(r.found).toBe(true);
-		expect(r.warnings).toEqual([]);
-		expect(r.config.mode).toBe("warn");
-		expect(r.config.bypassDomains).toEqual(["*.corp.com"]);
+		expect(r.config.maxUrls).toBe(5);
 	});
 });
