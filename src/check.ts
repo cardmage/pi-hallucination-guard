@@ -140,6 +140,7 @@ async function checkUrl(
 			url: c.url,
 			claim,
 			...(evidence.title ? { title: evidence.title } : {}),
+			...(evidence.kind ? { sourceKind: evidence.kind } : {}),
 			source: evidence.text,
 			...(evidence.partial ? { sourcePartial: true } : {}),
 			// Tool output found in the conversation may not even be this page.

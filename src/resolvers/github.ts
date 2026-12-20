@@ -295,6 +295,7 @@ export class GithubResolver {
 						return {
 							// An issue with all of its comments is the whole page; a pull request also has a diff and reviews.
 							complete: !isPr && opts.wantContent && Number(j.comments ?? 0) <= 30,
+							kind: isPr ? "pull request" : "issue",
 							title: `${isPr ? "PR" : "Issue"} #${str(j.number)}: ${str(j.title)}`,
 							text: lines(
 								`${isPr ? "Pull request" : "Issue"} #${str(j.number)} in ${t.owner}/${t.repo}: ${str(j.title)}`,
@@ -419,7 +420,7 @@ export class GithubResolver {
 	 * (no diff, no file list, only the first comments), so the text counts as partial unless
 	 * `render` says it is `complete`.
 	 */
-	private finish(url: string, r: ApiResponse, render: (obj: Json, parsed: unknown) => { title: string; text: string; complete?: boolean }): Evidence {
+	private finish(url: string, r: ApiResponse, render: (obj: Json, parsed: unknown) => { title: string; text: string; complete?: boolean; kind?: Evidence["kind"] }): Evidence {
 		const base = { url, via: "github" as const, status: r.status };
 		if (r.status === 200) {
 			const parsed = parse(r.body);
@@ -429,6 +430,7 @@ export class GithubResolver {
 				existence: "exists",
 				detail: "GitHub API 200",
 				...(page.title ? { title: page.title } : {}),
+				...(page.kind ? { kind: page.kind } : {}),
 				...(page.text ? { text: page.text.slice(0, MAX_TEXT_CHARS) } : {}),
 				...(page.complete && page.text.length <= MAX_TEXT_CHARS ? {} : { partial: true }),
 			};

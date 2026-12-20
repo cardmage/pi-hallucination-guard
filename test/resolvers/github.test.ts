@@ -123,11 +123,14 @@ describe("GithubResolver", () => {
 	it("renders issues and pull requests with state and comments", async () => {
 		const issue = await resolve(make(), "https://github.com/acme/widgets/issues/12");
 		expect(issue?.title).toBe("Issue #12: Crash on start");
+		expect(issue?.kind).toBe("issue");
 		expect(issue?.text).toContain("State: closed (completed)");
 		expect(issue?.text).toContain("Labels: bug");
 		expect(issue?.text).toContain("Fixed in v1.2.3.");
 		const pr = await resolve(make(), "https://github.com/acme/widgets/pull/7");
 		expect(pr?.title).toBe("PR #7: Add retry");
+		expect(pr?.kind).toBe("pull request");
+		expect((await resolve(make(), "https://github.com/acme/widgets"))?.kind).toBeUndefined();
 		expect(pr?.text).toContain("State: merged");
 	});
 

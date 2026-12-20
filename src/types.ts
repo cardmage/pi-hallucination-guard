@@ -120,6 +120,8 @@ export interface Evidence {
 	/** The page exists or may exist, but reading it needs credentials the guard lacks. */
 	authRequired?: boolean;
 	title?: string;
+	/** The page is a tracker item with a state of its own, which an answer may link to just to say it was filed. */
+	kind?: "issue" | "pull request";
 	/** Readable page text, when the resolver fetched it. */
 	text?: string;
 	/** `text` is not the whole page (a search-result snippet, a cut-off body, an API view without all comments). */

@@ -97,7 +97,7 @@ describe("AtlassianResolver", () => {
 
 	it("reads a public Jira issue anonymously", async () => {
 		const r = await resolve(anonymous(), "/jira/browse/PUB-1");
-		expect(r).toMatchObject({ existence: "exists", via: "jira", title: "PUB-1: Login fails" });
+		expect(r).toMatchObject({ existence: "exists", via: "jira", title: "PUB-1: Login fails", kind: "issue" });
 		expect(r?.text).toContain("Status: Resolved");
 		expect(r?.text).toContain("Resolution: Fixed");
 		expect(r?.text).toContain("Users cannot log in after 5 attempts.");

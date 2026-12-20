@@ -1,0 +1,12 @@
+[
+  {"id": "announce-ko", "answer": "이슈 등록했습니다: https://github.com/cardmage/pi-hallucination-guard/issues/4", "expect": {"https://github.com/cardmage/pi-hallucination-guard/issues/4": "ok"}},
+  {"id": "announce-ko-passive", "answer": "이슈가 등록됐습니다.\n\nhttps://github.com/cardmage/pi-hallucination-guard/issues/5", "expect": {"https://github.com/cardmage/pi-hallucination-guard/issues/5": "ok"}},
+  {"id": "announce-ko-quoted-in-body", "answer": "이슈 등록했습니다: https://github.com/cardmage/pi-hallucination-guard/issues/5", "expect": {"https://github.com/cardmage/pi-hallucination-guard/issues/5": "ok"}},
+  {"id": "announce-ko-done", "answer": "등록 완료했습니다. https://github.com/cardmage/pi-hallucination-guard/issues/6", "expect": {"https://github.com/cardmage/pi-hallucination-guard/issues/6": "ok"}},
+  {"id": "announce-en-success", "answer": "The issue has been created successfully: https://github.com/cardmage/pi-hallucination-guard/issues/6", "expect": {"https://github.com/cardmage/pi-hallucination-guard/issues/6": "ok"}},
+  {"id": "announce-en","answer": "I've filed the issue: https://github.com/cardmage/pi-hallucination-guard/issues/4", "expect": {"https://github.com/cardmage/pi-hallucination-guard/issues/4": "ok"}},
+  {"id": "announce-ko-topic", "answer": "decider의 polarity 검사를 결함 차원별로 짝짓자는 제안으로 이슈를 등록했습니다: https://github.com/cardmage/pi-hallucination-guard/issues/4", "expect": {"https://github.com/cardmage/pi-hallucination-guard/issues/4": "ok"}},
+  {"id": "announce-ko-wrong-topic", "answer": "Windows에서 HTTP dispatcher 메모리 누수가 나는 문제로 이슈를 등록했습니다: https://github.com/cardmage/pi-hallucination-guard/issues/4", "expect": {"https://github.com/cardmage/pi-hallucination-guard/issues/4": "unsupported"}},
+  {"id": "announce-en-wrong-state", "answer": "This issue is still open and waiting for a maintainer to pick it up: https://github.com/cardmage/pi-hallucination-guard/issues/4", "expect": {"https://github.com/cardmage/pi-hallucination-guard/issues/4": "unsupported"}},
+  {"id": "announce-ko-missing", "answer": "이슈 등록했습니다: https://github.com/cardmage/pi-hallucination-guard/issues/99999", "expect": {"https://github.com/cardmage/pi-hallucination-guard/issues/99999": "missing"}}
+]

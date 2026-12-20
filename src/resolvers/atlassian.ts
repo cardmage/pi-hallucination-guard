@@ -246,7 +246,7 @@ export class AtlassianResolver {
 		authenticated: boolean,
 		/** Looks up the container (project / space). A visible container makes an anonymous 404 trustworthy. */
 		probe: (() => Promise<RawResponse>) | undefined,
-		render: (j: Json) => { title: string; text: string; partial?: boolean },
+		render: (j: Json) => { title: string; text: string; partial?: boolean; kind?: Evidence["kind"] },
 	): Promise<Evidence | undefined> {
 		const name = via === "jira" ? "Jira" : "Confluence";
 		const json = parseJson(r.body);
@@ -260,6 +260,7 @@ export class AtlassianResolver {
 				status: 200,
 				detail: `${name} API 200`,
 				...(page.title ? { title: page.title } : {}),
+				...(page.kind ? { kind: page.kind } : {}),
 				...(page.text ? { text: page.text.slice(0, MAX_TEXT_CHARS) } : {}),
 				...(page.partial || page.text.length > MAX_TEXT_CHARS ? { partial: true } : {}),
 			};
@@ -289,7 +290,7 @@ export class AtlassianResolver {
 
 const MAX_COMMENTS = 30;
 
-function renderIssue(j: Json): { title: string; text: string; partial?: boolean } {
+function renderIssue(j: Json): { title: string; text: string; partial?: boolean; kind: "issue" } {
 	const f = asObj(j.fields);
 	const name = (v: unknown) => str(asObj(v).name) || str(asObj(v).displayName);
 	const list = (v: unknown) => (Array.isArray(v) ? v.map((x) => (typeof x === "string" ? x : name(x))).filter(Boolean).join(", ") : "");
@@ -318,7 +319,7 @@ function renderIssue(j: Json): { title: string; text: string; partial?: boolean 
 	}
 	const total = Number(asObj(f.comment).total ?? (Array.isArray(comments) ? comments.length : 0));
 	const shown = Array.isArray(comments) ? Math.min(comments.length, MAX_COMMENTS) : 0;
-	return { title: `${str(j.key)}: ${str(f.summary)}`, text: parts.join("\n"), ...(total > shown ? { partial: true } : {}) };
+	return { title: `${str(j.key)}: ${str(f.summary)}`, text: parts.join("\n"), kind: "issue", ...(total > shown ? { partial: true } : {}) };
 }
 
 function renderPage(j: Json): { title: string; text: string } {

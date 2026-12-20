@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { CITED } from "../src/claims.ts";
 import { defaultConfig } from "../src/config.ts";
-import { buildPrompt, Grounder, type GroundInput, parseVerdict, quoteCheck, SYSTEM_PROMPT } from "../src/grounding.ts";
+import { buildPrompt, Grounder, type GroundInput, itemNote, parseVerdict, quoteCheck, SYSTEM_PROMPT } from "../src/grounding.ts";
 import { pickGroundingModel } from "../src/model.ts";
 import type { GroundingConfig } from "../src/types.ts";
 import { fakeModel, fakeRegistry } from "./helpers/fakes.ts";
@@ -70,6 +70,26 @@ describe("quoteCheck", () => {
 		await g.judge(input({ claim: { kind: "inline", passage: `The docs say: "The default terminationGracePeriodSeconds setting is 30 seconds." (${CITED})`, plain: "x" }, source: page }), signal());
 		expect(registry.calls).toHaveLength(2);
 		for (const call of registry.calls) expect(call.prompt).toContain("occurs word for word in the page");
+	});
+});
+
+describe("itemNote", () => {
+	const model = fakeModel("anthropic", "claude-haiku-5-5");
+
+	it("tells the judge that a linked issue may only be announced as filed, on both passes", async () => {
+		const registry = fakeRegistry({ models: [model], reply: '{"quote":"State: open","compare":"x","verdict":"CONTRADICTED"}' });
+		const g = new Grounder({ model, registry, config: cfg() });
+		await g.judge(input({ claim: { kind: "inline", passage: `이슈 등록했습니다: ${CITED}`, plain: "이슈 등록했습니다:" }, sourceKind: "issue" }), signal());
+		expect(registry.calls).toHaveLength(2);
+		for (const call of registry.calls) expect(call.prompt).toContain("SOURCE is an issue. If the cited statement only announces that it was filed");
+		expect(itemNote("pull request")).toContain("SOURCE is a pull request.");
+	});
+
+	it("leaves the prompt for every other page as it was", async () => {
+		const registry = fakeRegistry({ models: [model], reply: verdict("SUPPORTED") });
+		await new Grounder({ model, registry, config: cfg() }).judge(input(), signal());
+		expect(registry.calls[0]!.prompt).toBe(buildPrompt(input(), input().source, false));
+		expect(itemNote(undefined)).toBe("");
 	});
 });
 

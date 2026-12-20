@@ -64,6 +64,20 @@ export function quoteCheck(passage: string, source: string, sourceIsWhole: boole
 	return lines.length > 0 ? ["", "Exact-match check of the text PASSAGE puts in quotation marks, done by string search over the whole page:", ...lines].join("\n") : "";
 }
 
+/**
+ * Told to the judge when the cited page is an issue or a pull request. An answer often links one
+ * only to say that it was just filed, and the state line of a new item ("open", no comments) then
+ * reads like a contradiction of "filed". Kept out of the system prompt so that the judging of
+ * every other kind of page stays exactly as it was measured.
+ */
+export function itemNote(kind: GroundInput["sourceKind"]): string {
+	if (!kind) return "";
+	return [
+		"",
+		`SOURCE is ${kind === "issue" ? "an issue" : "a pull request"}. If the cited statement only announces that it was filed, opened or created ("issue filed: …", "PR opened: …", "이슈 등록했습니다: …"), it is SUPPORTED when SOURCE fits what the passage says the item is about: a newly created item is normally open and has no comments yet. Anything the passage says about its state or its content is checked as usual.`,
+	].join("\n");
+}
+
 /** Added to the prompt when a negative verdict is checked a second time. */
 function secondOpinion(first: Parsed): string {
 	return [
@@ -81,6 +95,8 @@ export interface GroundInput {
 	url: string;
 	claim: Claim;
 	title?: string;
+	/** The page is an issue or a pull request (see {@link itemNote}). */
+	sourceKind?: "issue" | "pull request";
 	/** Full readable text of the page. */
 	source: string;
 	/** The text is not the whole page (a cut-off body, an API view without every comment). */
@@ -211,8 +227,8 @@ export class Grounder {
 		// and stray tool output cannot show what the page is about.
 		const incomplete = input.sourcePartial === true || input.sourceFragment === true;
 		const moot = (v: GroundingVerdict) => (v === "NOT_FOUND" && incomplete) || (v === "UNRELATED" && input.sourceFragment === true);
-		const quotes = quoteCheck(input.claim.passage, input.source, !incomplete);
-		let result = await this.call(input, first.text, first.partial || incomplete, signal, quotes);
+		const notes = itemNote(input.sourceKind) + quoteCheck(input.claim.passage, input.source, !incomplete);
+		let result = await this.call(input, first.text, first.partial || incomplete, signal, notes);
 		let passes = 1;
 		if (moot(result.verdict)) return { verdict: "UNKNOWN", detail: "only part of the page was available", model: this.modelLabel, passes, ms: Date.now() - started };
 
@@ -222,7 +238,7 @@ export class Grounder {
 		const unseen = result.verdict === "UNKNOWN" && first.partial && result.detail !== JUDGE_FAILED;
 		if ((negative || unseen) && cfg.retryMaxChars > 0 && !signal.aborted) {
 			const second = first.partial && cfg.retryMaxChars > cfg.maxChars ? selectExcerpt(input.source, query, cfg.retryMaxChars) : first;
-			const again = await this.call(input, second.text, second.partial || incomplete, signal, quotes + (negative ? secondOpinion(result) : ""));
+			const again = await this.call(input, second.text, second.partial || incomplete, signal, notes + (negative ? secondOpinion(result) : ""));
 			passes = 2;
 			// No second opinion (provider failure): an unconfirmed negative does not stand.
 			result = again.detail === JUDGE_FAILED && negative ? { verdict: "UNKNOWN", detail: "could not be confirmed" } : again;
