@@ -5,6 +5,7 @@
  * the citation marked, and the parts of the page most relevant to that passage.
  */
 
+import { createHash } from "node:crypto";
 import type { Api, AssistantMessage, Model, UserMessage } from "@earendil-works/pi-ai";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { CITED, type Claim, OTHER } from "./claims.ts";
@@ -203,7 +204,7 @@ export class Grounder {
 	 * Identical requests share one model call, so judging can start while the answer is still streaming.
 	 */
 	judge(input: GroundInput, signal: AbortSignal): Promise<GroundingResult> {
-		const key = `${input.url}\n${input.claim.passage}\n${input.source.length}:${input.source.slice(0, 64)}`;
+		const key = `${input.url}\n${input.claim.passage}\n${createHash("sha1").update(input.source).digest("hex")}`;
 		const known = this.memo.get(key);
 		if (known) return known.then((r) => ({ ...r, passes: 0, ms: 0 }));
 		const p = this.run(input, signal);

@@ -11,6 +11,38 @@ const result = (id: string, name: string, text: string, isError = false): LooseM
 	content: [{ type: "text", text }],
 });
 
+describe("ownWork", () => {
+	const PR = "https://github.com/acme/app/pull/42";
+	const own = (url: string, name: string, args: unknown, text: string) => {
+		const messages = [call("1", name, args), result("1", name, text)];
+		return new ContextIndex(messages, messages.length).ownWork(url);
+	};
+
+	it("recognises gh commands that write to the item", () => {
+		expect(own(PR, "bash", { command: "gh pr create --fill" }, `${PR}\n`)).toBe(true);
+		expect(own(PR, "bash", { command: "gh pr merge 42 --squash" }, "Merged")).toBe(true);
+		expect(own(PR, "bash", { command: `gh pr edit ${PR} --title x` }, "ok")).toBe(true);
+		expect(own(PR, "bash", { command: "gh pr comment 42 -R acme/app --body hi" }, `${PR}#issuecomment-1`)).toBe(true);
+		expect(own(PR, "bash", { command: "gh api repos/acme/app/pulls/42/comments -f body=hi" }, "{}")).toBe(true);
+	});
+
+	it("does not take reading, other items or other repositories for it", () => {
+		expect(own(PR, "bash", { command: "gh pr view 42" }, PR)).toBe(false);
+		expect(own(PR, "bash", { command: "gh api repos/acme/app/pulls/42" }, "{}")).toBe(false);
+		expect(own(PR, "bash", { command: "gh pr merge 42 -R acme/other" }, "Merged")).toBe(false);
+		expect(own(PR, "bash", { command: "gh pr merge 41" }, "Merged")).toBe(false);
+		expect(own(PR, "bash", { command: "gh pr create --fill" }, `see ${PR} for background`)).toBe(false);
+	});
+
+	it("recognises MCP tools, also behind an adapter", () => {
+		expect(own(PR, "mcp__github__create_pull_request", { owner: "acme", repo: "app" }, `{"id":"1","url":"${PR}"}`)).toBe(true);
+		expect(own(PR, "mcp", { tool: "github_merge_pull_request", args: { owner: "acme", repo: "app", pullNumber: 42 } }, "{}")).toBe(true);
+		expect(own("https://x.atlassian.net/browse/PROJ-12", "createJiraIssue", { summary: "s" }, '{"id":"1","key":"PROJ-12"}')).toBe(true);
+		expect(own(PR, "mcp__github__pull_request_read", { owner: "acme", repo: "app", pullNumber: 42 }, PR)).toBe(false);
+		expect(own(PR, "memory_write", { text: PR }, PR)).toBe(false);
+	});
+});
+
 describe("ContextIndex", () => {
 	const TIMEOUT_PAGE = "Timeout\nThe default timeout is 30 seconds. It applies to every request unless a per-request value is given.";
 	const ISSUE = '{"key":"PROJ-123","summary":"Login fails","description":"Users cannot log in after five failed attempts."}';

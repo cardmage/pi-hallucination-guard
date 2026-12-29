@@ -104,7 +104,9 @@ async function checkUrl(
 	signal: AbortSignal,
 	speculative = false,
 ): Promise<UrlFinding> {
-	const grounding = deps.config.grounding.enabled && deps.judge !== undefined;
+	// What the agent says about a pull request or an issue it has just written is a report of its own work
+	// (tests run, comments left, merged), not something cited from the page: only the address is checked.
+	const grounding = deps.config.grounding.enabled && deps.judge !== undefined && !context?.ownWork(c.url);
 	const hit = context?.lookup(c.url);
 	let evidence: Evidence;
 	if (hit && !grounding) {

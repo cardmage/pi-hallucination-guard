@@ -76,6 +76,33 @@ describe("selectUrls", () => {
 	});
 });
 
+describe("the agent's own pull request", () => {
+	const PR = "https://github.com/acme/app/pull/42";
+	const bash = (command: string, text: string, isError = false): LooseMessage[] => [
+		{ role: "assistant", content: [{ type: "toolCall", id: "1", name: "bash", arguments: { command } }] },
+		{ role: "toolResult", toolCallId: "1", toolName: "bash", isError, content: [{ type: "text", text }] },
+	];
+	const contradicted = () => harness({ [PR]: PAGE }, { [PR]: "CONTRADICTED" });
+
+	it("does not judge the report of a pull request the agent created", async () => {
+		const h = contradicted();
+		const r = await run(`PR을 머지했습니다: ${PR}`, h, bash("git push && gh pr create --fill", `Creating pull request\n${PR}\n`));
+		expect(r.findings[0]!.status).toBe("ok");
+		expect(h.judged).toHaveLength(0);
+	});
+
+	it("still judges a pull request the agent only read, or failed to write", async () => {
+		for (const messages of [bash("gh pr view 42", `${PR}\n`), bash("gh pr merge 42", "not mergeable", true), []]) {
+			expect((await run(`Merged: ${PR}`, contradicted(), messages)).findings[0]!.status).toBe("unsupported");
+		}
+	});
+
+	it("still reports a created-looking address that does not exist", async () => {
+		const r = await run("PR: https://github.com/acme/app/pull/43", harness({}), bash("gh pr create --fill", `${PR}\n`));
+		expect(r.findings[0]!.status).toBe("missing");
+	});
+});
+
 describe("checkAnswer", () => {
 	it("returns nothing to do for an answer without checkable URLs", async () => {
 		const h = harness({});

@@ -34,7 +34,21 @@ interface ToolCall {
 	argText: string;
 	/** Canonical keys of the URLs in the arguments. */
 	urlKeys: Set<string>;
+	/** The arguments as written, for shell commands. */
+	command: string;
+	/** Name of the tool that was really called (MCP adapters take it as an argument). */
+	target: string;
 }
+
+/** `gh` / `glab` subcommands that write to an item, with the item when it comes first. */
+const WRITE_CLI = /\b(?:gh|glab)\s+(?:pr|mr|issue)\s+(?:create|new|edit|update|merge|ready|comment|note|review|close|reopen)\b(?:[ \t]+["']?#?([^\s"';|&]+))?([^\n;|&]*)/gi;
+/** `gh api` calls that write: an explicit method, or fields without a method. */
+const WRITE_API = /\bgh\s+api\b(?=[^\n;|&]*\s(?:-X\s*|--method[\s=]+)(?:POST|PATCH|PUT)\b|(?![^\n;|&]*\s(?:-X\s*|--method[\s=]+)GET\b)[^\n;|&]*\s(?:-f|-F|--field|--raw-field|--input)\b)[^\n;|&]*/gi;
+const ITEM_TOOL = /issue|pull|merge|comment|review|jira|confluence|(?:^|[_-])(?:pr|mr)(?:[_-]|$)/i;
+const WRITE_TOOL = /(?:^|[_-])(?:create|update|edit|add|merge|submit|write|transition|close|reopen)(?:[_-]|$)|(?:create|update|edit|add|merge|transition)(?=[A-Z])/;
+const READ_TOOL = /(?:^|[_-])(?:get|list|search|read|fetch|find)(?:[_-]|$)/i;
+/** A write tool answers with the item it wrote; anything longer may list other items too. */
+const MAX_WRITE_RESULT = 2000;
 
 interface ToolResult {
 	toolName: string;
@@ -61,6 +75,11 @@ function collectStrings(value: unknown, out: string[], depth = 0): void {
 	else if (typeof value === "number") out.push(String(value));
 	else if (Array.isArray(value)) for (const v of value) collectStrings(v, out, depth + 1);
 	else if (value && typeof value === "object") for (const v of Object.values(value)) collectStrings(v, out, depth + 1);
+}
+
+function stringArg(args: unknown, name: string): string {
+	const v = args && typeof args === "object" ? (args as Record<string, unknown>)[name] : undefined;
+	return typeof v === "string" ? v : "";
 }
 
 function hasToken(haystackLower: string, token: string): boolean {
@@ -145,6 +164,8 @@ export class ContextIndex {
 						id: part.id,
 						name: typeof part.name === "string" ? part.name : "tool",
 						argText: argText.toLowerCase(),
+						command: stringArg(part.arguments, "command"),
+						target: stringArg(part.arguments, "tool") || (typeof part.name === "string" ? part.name : ""),
 						urlKeys: new Set(extractUrls(argText, { skipCodeBlocks: false }).map((x) => x.key)),
 					});
 				}
@@ -157,6 +178,39 @@ export class ContextIndex {
 				this.orderedResults.push(r);
 			}
 		}
+	}
+
+	/**
+	 * True when the agent itself created or changed the issue / pull request behind this URL in this
+	 * session (`gh pr create`, `gh pr merge 12`, an MCP `create_pull_request`, …). Only calls that
+	 * succeeded count.
+	 */
+	ownWork(url: string): boolean {
+		const key = canonicalKey(url);
+		const ids = identifiersFor(url, this.enterpriseHosts);
+		const names = (textLower: string) => ids.some((all) => all.every((t) => hasToken(textLower, t)));
+		return this.calls.some((call) => {
+			const result = this.results.get(call.id);
+			if (!result) return false;
+			if (call.command) {
+				let wrote = false;
+				for (const m of call.command.matchAll(WRITE_CLI)) {
+					wrote = true;
+					const item = m[1] ?? "";
+					if (/^https?:/i.test(item) && canonicalKey(item) === key) return true;
+					// "gh pr merge 12": the repository is the current one unless -R names another.
+					const repo = /\s(?:-R|--repo)[\s=]+["']?([^\s"']+)/.exec(m[2] ?? "")?.[1]?.toLowerCase();
+					if (/^\d+$/.test(item) && ids.some((all) => all.length === 3 && all[2] === item && (!repo || repo.endsWith(`${all[0]}/${all[1]}`.toLowerCase())))) return true;
+				}
+				for (const m of call.command.matchAll(WRITE_API)) if (names(m[0].toLowerCase())) return true;
+				// These commands print the address of the item on a line of its own.
+				return wrote && result.text.split("\n").some((l) => /^\s*https?:\/\/\S+\s*$/.test(l) && canonicalKey(l.trim()) === key);
+			}
+			if (!ITEM_TOOL.test(call.target) || !WRITE_TOOL.test(call.target) || READ_TOOL.test(call.target)) return false;
+			// The arguments of a "create" call can only name other items (in its body).
+			if (!/create/i.test(call.target) && (call.urlKeys.has(key) || names(call.argText))) return true;
+			return extractUrls(result.text, { skipCodeBlocks: false })[0]?.key === key || (result.text.length <= MAX_WRITE_RESULT && names(result.lower));
+		});
 	}
 
 	lookup(url: string): ContextHit | undefined {

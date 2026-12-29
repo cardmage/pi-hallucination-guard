@@ -299,7 +299,7 @@ export class GithubResolver {
 							title: `${isPr ? "PR" : "Issue"} #${str(j.number)}: ${str(j.title)}`,
 							text: lines(
 								`${isPr ? "Pull request" : "Issue"} #${str(j.number)} in ${t.owner}/${t.repo}: ${str(j.title)}`,
-								`State: ${state} · Author: ${str(asObj(j.user).login)} · Created: ${str(j.created_at)} · Comments: ${str(j.comments)}`,
+								`State: ${state} · Author: ${str(asObj(j.user).login)} · Created: ${str(j.created_at)} · Comments: ${str(j.comments)}${isPr ? " (code reviews, review comments, CI checks and the diff are not shown here)" : ""}`,
 								labels.length ? `Labels: ${labels.join(", ")}` : "",
 								"",
 								str(j.body),

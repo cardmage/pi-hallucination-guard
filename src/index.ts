@@ -153,8 +153,12 @@ export function createGuard(options: GuardOptions = {}) {
 		pi.on("before_agent_start", (event, ctx) => {
 			// A new user prompt starts a new rewrite budget. Rewrite continuations never pass here.
 			if (event.messageType === "user") state.rewriteCount = 0;
+			state.resolvers?.forgetChangeable();
 			setStatus(ctx, undefined);
 		});
+
+		// Any tool may have merged, edited or created what an earlier lookup saw.
+		pi.on("tool_execution_end", () => state.resolvers?.forgetChangeable());
 
 		/** Stage 2 judge for the current session model / configuration. */
 		const grounderFor = (ctx: ExtensionContext): Grounder | undefined => {

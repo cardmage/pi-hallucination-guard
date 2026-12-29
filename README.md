@@ -68,6 +68,7 @@ One small model call per URL that exists and has readable text.
 
 - **What was claimed**: the sentence, list item or table row that holds the URL. The citation in question is marked `⟦CITED⟧`, other citations of the same paragraph `⟦other⟧`. Footnote numbers (`[1]`, `[^1]`) are traced back to the sentences that carry them. A link listed under "Sources:" without a statement of its own is only checked for being the right kind of page.
 - **Which part of the page**: when the text is longer than `grounding.maxChars` (24,000 characters by default), the passages sharing the most numbers, identifiers and words with the claim are sent. Numbers and identifiers still match when the answer and the page are in different languages.
+- **The agent's own issues and pull requests are not judged**: when the agent created, edited, merged or commented on the item in this session (`gh`, `glab`, an MCP tool), what it says about it is a report of its own work, not a citation. Only the address is checked.
 - **Verdicts**: `SUPPORTED` / `CONTRADICTED` (the page says something else) / `NOT_FOUND` (the page does not contain it) / `UNRELATED` (another subject) / `UNKNOWN` (cannot tell, or the text is a login / cookie wall or an error page instead of the content; passes). A false alarm costs a rewrite and can remove a correct citation, so a negative verdict (`CONTRADICTED`, `NOT_FOUND`, `UNRELATED`) gets a second opinion — on a much larger excerpt (`grounding.retryMaxChars`) when the first look was partial — and only fails when both agree.
 - **Model**: leave `grounding.provider` / `model` empty and the guard picks the cheapest model of the session's provider whose name says `haiku`, `flash`, `mini`, `nano`, `lite`, … (within `enabledModels` if you set them), and falls back to the session model. `/citation-guard status` shows the choice.
 
@@ -75,7 +76,7 @@ One small model call per URL that exists and has readable text.
 
 - **While the answer is streaming**, stage 1 starts for every URL as it appears, and stage 2 runs as soon as a paragraph is complete. When the answer ends, usually only the URLs of the last paragraph are left.
 - All URLs are handled in parallel (`http.concurrency`, `grounding.concurrency`).
-- Results are cached for the session. Citations that survive a rewrite unchanged are not checked again.
+- Results are cached for the session. Citations that survive a rewrite unchanged are not checked again. GitHub, Jira and Confluence results and "missing" addresses are looked up again after a tool ran or you sent a prompt, since they may have changed.
 - When the overall budget (`timeoutMs`, 20 s) runs out, unfinished URLs pass as "unverified". When the judge model fails once (a rate limit, an outage) it is left alone for 30 s and citations pass. The check never stalls a session.
 - In the TUI, `Esc` skips a running check.
 

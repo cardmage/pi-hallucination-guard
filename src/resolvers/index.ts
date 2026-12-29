@@ -38,6 +38,10 @@ export interface ResolversDeps {
 
 const MAX_CACHE = 300;
 
+function changeable(e: Evidence): boolean {
+	return e.existence === "missing" || e.via === "github" || e.via === "jira" || e.via === "confluence";
+}
+
 export class Resolvers {
 	readonly github: GithubResolver;
 	readonly atlassian: AtlassianResolver;
@@ -48,6 +52,8 @@ export class Resolvers {
 	/** Decisive results, by canonical URL. */
 	private readonly cache = new Map<string, Evidence>();
 	private readonly inflight = new Map<string, Promise<Evidence>>();
+	/** Raised by {@link forgetChangeable}: a lookup begun before it must not be cached after it. */
+	private generation = 0;
 	private readonly deps: ResolversDeps;
 
 	constructor(deps: ResolversDeps) {
@@ -139,6 +145,7 @@ export class Resolvers {
 		if (running) return running.then((e) => ({ ...e, url }));
 
 		const started = Date.now();
+		const generation = this.generation;
 		// An in-flight request is shared (prefetch + final check), so it must not die with one caller's signal.
 		const own = new AbortController();
 		const onAbort = () => own.abort();
@@ -150,14 +157,14 @@ export class Resolvers {
 			.then((e) => {
 				const out = { ...e, ms: Date.now() - started };
 				if (tracing()) void trace({ event: "resolve", url, via: e.via, existence: e.existence, detail: e.detail, ms: out.ms });
-				if (e.existence !== "unknown" && !e.transient) {
+				if (e.existence !== "unknown" && !e.transient && (generation === this.generation || !changeable(e))) {
 					if (this.cache.size >= MAX_CACHE) this.cache.delete(this.cache.keys().next().value as string);
 					this.cache.set(key, out);
 				}
 				return out;
 			})
 			.finally(() => {
-				this.inflight.delete(key);
+				if (this.inflight.get(key) === p) this.inflight.delete(key);
 				opts.signal.removeEventListener("abort", onAbort);
 			});
 		this.inflight.set(key, p);
@@ -206,6 +213,16 @@ export class Resolvers {
 	/** Fetches the GitHub token ahead of the first check (it costs a process spawn). */
 	warmUp(): void {
 		if (this.deps.config.github.enabled) void this.github.token("github.com").catch(() => undefined);
+	}
+
+	/**
+	 * Drops what a tool call or the user may have changed since it was looked up: a pull request that
+	 * was open may be merged now, and an address that did not exist may have been created.
+	 */
+	forgetChangeable(): void {
+		this.generation++;
+		this.inflight.clear();
+		for (const [key, e] of this.cache) if (changeable(e)) this.cache.delete(key);
 	}
 
 	clear(): void {
