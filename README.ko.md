@@ -31,7 +31,7 @@ pi -e npm:pi-hallucination-guard
 pi -e ./            # 로컬 체크아웃에서
 ```
 
-**Node.js ≥ 22.19.0** (Pi와 동일). Windows, macOS, Linux를 지원합니다. 설정 파일 없이 바로 동작합니다.
+**Node.js ≥ 24**. Windows, macOS, Linux를 지원합니다. 설정 파일 없이 바로 동작합니다.
 
 ## 동작 방식
 

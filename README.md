@@ -31,7 +31,7 @@ pi -e npm:pi-hallucination-guard
 pi -e ./            # from a local checkout
 ```
 
-Requires **Node.js ≥ 22.19.0** (same as Pi). Works on Windows, macOS and Linux, and needs no configuration to start.
+Requires **Node.js ≥ 24**. Works on Windows, macOS and Linux, and needs no configuration to start.
 
 ## How it works
 
